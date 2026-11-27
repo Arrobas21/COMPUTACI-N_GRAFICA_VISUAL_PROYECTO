@@ -1,5 +1,5 @@
 """Simulador de desastre 3D - escenario del Pabellon Universitario (OpenGL 3.3 core).
-Controles: WASD mover, mouse mirar, SHIFT correr, F1 wireframe, ESC salir. Suelo, escaleras y gravedad."""
+Controles: WASD mover, mouse mirar, SHIFT correr, F1 wireframe, F2 dia/noche, N siguiente nota, ESC salir."""
 import ctypes
 import math
 import os
@@ -68,6 +68,9 @@ from OpenGL.GL import (
     glViewport,
 )  # noqa: F401
 
+from DiaNoche import RenderizadorCielo, SistemaDiaNoche
+from NotasDesastre import GestorNotasDesastre, RenderizadorNotaPostit
+
 ASSETS = Path(__file__).parent / "assets" / "pabellon_final.npz"
 COLISIONES_ASSETS = (
     Path(__file__).parent / "assets" / "colisiones_final.npz"
@@ -92,17 +95,18 @@ void main(){ vN = aNormal; vP = aPos; gl_Position = uVP * vec4(aPos, 1.0); }
 FS = """#version 330 core
 in vec3 vN; in vec3 vP;
 uniform vec4 uColor; uniform float uEmit; uniform vec3 uSun; uniform vec3 uEye;
+uniform vec3 uSunColor; uniform vec3 uAmbGround; uniform vec3 uAmbSky; uniform vec3 uSkyColor;
 out vec4 FragColor;
 void main(){
     vec3 n = normalize(vN);
     if(!gl_FrontFacing) n = -n;
     float diff = max(dot(n, uSun), 0.0);
     float hemi = 0.5 + 0.5 * n.y;
-    vec3 amb = mix(vec3(0.30, 0.28, 0.26), vec3(0.45, 0.52, 0.62), hemi);
-    vec3 col = uColor.rgb * (amb + vec3(1.0, 0.95, 0.85) * diff * 0.85);
+    vec3 amb = mix(uAmbGround, uAmbSky, hemi);
+    vec3 col = uColor.rgb * (amb + uSunColor * diff);
     col = mix(col, uColor.rgb, uEmit);
     float d = length(vP - uEye);
-    col = mix(col, vec3(0.62, 0.74, 0.88), clamp((d - 80.0) / 220.0, 0.0, 0.85));
+    col = mix(col, uSkyColor, clamp((d - 80.0) / 220.0, 0.0, 0.85));
     FragColor = vec4(col, uColor.a);
 }
 """
@@ -312,11 +316,20 @@ def main():
     glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
     glfw.window_hint(glfw.SAMPLES, 4)
 
-    # Titulo de la ventana con el salon seleccionado
-    titulo_ventana = "Simulador Desastre 3D - Pabellon"
+    # Sistema de dia y noche aleatorio al momento de spawnear
+    sistema_dia_noche = SistemaDiaNoche()
+    estado_dia_prev = sistema_dia_noche.nombre_estado
+    info_salon = None
+
+    # Titulo de la ventana con el salon seleccionado y el momento del dia
+    titulo_base = "Simulador Desastre 3D - Pabellon"
     if spawn_inicial:
         posicion, yaw_inicio, pitch_inicio, info_salon = spawn_inicial
-        titulo_ventana = f"Simulador Desastre 3D - Pabellon [{info_salon.get('piso', '')} - {info_salon.get('aula', '')}]"
+        titulo_base = (
+            f"Simulador Desastre 3D - Pabellon "
+            f"[{info_salon.get('piso', '')} - {info_salon.get('aula', '')}]"
+        )
+    titulo_ventana = f"{titulo_base} ({estado_dia_prev})"
 
     win = glfw.create_window(
         1280, 720,
@@ -334,6 +347,8 @@ def main():
 
     # Preparar el escenario
     prog = compile_program()
+    cielo = RenderizadorCielo()
+    hud_notas = RenderizadorNotaPostit()
     opaque, glass = load_scene()
     ground = make_ground()
     colisiones = cargar_colisiones()
@@ -341,15 +356,14 @@ def main():
 
     loc = {
         n: glGetUniformLocation(prog, n)
-        for n in ("uVP", "uColor", "uEmit", "uSun", "uEye")
+        for n in (
+            "uVP", "uColor", "uEmit", "uSun", "uEye",
+            "uSunColor", "uAmbGround", "uAmbSky", "uSkyColor",
+        )
     }
-
-    sun = np.array([0.4, 0.8, 0.45], np.float32)
-    sun /= np.linalg.norm(sun)
 
     glEnable(GL_DEPTH_TEST)
     glEnable(GL_MULTISAMPLE)
-    glClearColor(0.62, 0.74, 0.88, 1)
 
     # Posición inicial del jugador
     if spawn_inicial:
@@ -374,6 +388,9 @@ def main():
         )
         yaw, pitch = float(yaw), float(pitch)
 
+    print(f"Ciclo inicial al spawnear: {sistema_dia_noche.nombre_estado}")
+    gestor_notas = GestorNotasDesastre(posicion_inicial=eye, info_spawn=info_salon)
+
     frames = 0
     last = glfw.get_time()
 
@@ -382,6 +399,8 @@ def main():
 
     wire = False
     f1_prev = False
+    f2_prev = False
+    n_prev = False
 
     # Bucle principal del simulador
     while (
@@ -519,15 +538,30 @@ def main():
                 eye[1] = pies_siguientes + ALTURA_OJOS
 
         # ---------------------------------
-        # 5. MODO WIREFRAME
+        # 5. MODO WIREFRAME, DIA/NOCHE Y NOTAS
         # ---------------------------------
 
         f1 = k(glfw.KEY_F1)
-
         if f1 and not f1_prev:
             wire = not wire
-
         f1_prev = f1
+
+        f2 = k(glfw.KEY_F2)
+        if f2 and not f2_prev:
+            sistema_dia_noche.alternar()
+        f2_prev = f2
+
+        tecla_n = k(glfw.KEY_N)
+        if tecla_n and not n_prev:
+            gestor_notas.siguiente_nota()
+        n_prev = tecla_n
+
+        ilum = sistema_dia_noche.obtener_iluminacion()
+        if ilum.estado != estado_dia_prev:
+            estado_dia_prev = ilum.estado
+            glfw.set_window_title(win, f"{titulo_base} ({estado_dia_prev})")
+
+        gestor_notas.actualizar(dt, eye)
 
         # ---------------------------------
         # 6. CONFIGURACIÓN DEL RENDERIZADO
@@ -536,25 +570,22 @@ def main():
         w, h = glfw.get_framebuffer_size(win)
 
         glViewport(0, 0, w, max(h, 1))
-
+        glClearColor(ilum.cielo[0], ilum.cielo[1], ilum.cielo[2], 1.0)
         glClear(
             GL_COLOR_BUFFER_BIT |
             GL_DEPTH_BUFFER_BIT
         )
 
+        proj = perspective(70, w / max(h, 1), 0.1, 600)
+        vp_cielo = proj @ look_dir(np.zeros(3, np.float32), fwd)
+        vp = proj @ look_dir(eye, fwd)
+
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+        cielo.dibujar(vp_cielo, ilum)
+
         glPolygonMode(
             GL_FRONT_AND_BACK,
             GL_LINE if wire else GL_FILL
-        )
-
-        vp = (
-            perspective(
-                70,
-                w / max(h, 1),
-                0.1,
-                600
-            )
-            @ look_dir(eye, fwd)
         )
 
         glUseProgram(prog)
@@ -564,11 +595,27 @@ def main():
         )
 
         glUniform3fv(
-            loc["uSun"], 1, sun
+            loc["uSun"], 1, np.array(ilum.dir_luz, np.float32)
         )
 
         glUniform3fv(
             loc["uEye"], 1, eye
+        )
+
+        glUniform3fv(
+            loc["uSunColor"], 1, np.array(ilum.color_luz, np.float32)
+        )
+
+        glUniform3fv(
+            loc["uAmbGround"], 1, np.array(ilum.amb_suelo, np.float32)
+        )
+
+        glUniform3fv(
+            loc["uAmbSky"], 1, np.array(ilum.amb_cielo, np.float32)
+        )
+
+        glUniform3fv(
+            loc["uSkyColor"], 1, np.array(ilum.cielo, np.float32)
         )
 
         # ---------------------------------
@@ -607,6 +654,14 @@ def main():
 
         glDepthMask(GL_TRUE)
         glDisable(GL_BLEND)
+
+        # Dibujar nota Post-it en la esquina superior derecha siempre rellena
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+        hud_notas.dibujar(
+            w, h,
+            gestor_notas.nota_actual,
+            1.0 if shot else gestor_notas.progreso_entrada,
+        )
 
         glfw.swap_buffers(win)
 
