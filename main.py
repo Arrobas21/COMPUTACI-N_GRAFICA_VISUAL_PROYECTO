@@ -1,5 +1,5 @@
 """Simulador de desastre 3D - escenario del Pabellon Universitario (OpenGL 3.3 core).
-Controles: WASD mover, mouse mirar, SHIFT correr, F1 wireframe, F2 dia/noche, N siguiente nota, ESC salir."""
+Controles: WASD mover, mouse mirar, SHIFT correr, F1 wireframe, F2 dia/noche, F3 flechas, N siguiente nota, ESC salir."""
 import ctypes
 import math
 import os
@@ -70,6 +70,7 @@ from OpenGL.GL import (
 
 from DiaNoche import RenderizadorCielo, SistemaDiaNoche
 from NotasDesastre import GestorNotasDesastre, RenderizadorNotaPostit
+from RutasEvacuacion import NavegadorEvacuacion, RenderizadorFlechas, configurar_destino
 
 ASSETS = Path(__file__).parent / "assets" / "pabellon_final.npz"
 COLISIONES_ASSETS = (
@@ -391,6 +392,29 @@ def main():
     print(f"Ciclo inicial al spawnear: {sistema_dia_noche.nombre_estado}")
     gestor_notas = GestorNotasDesastre(posicion_inicial=eye, info_spawn=info_salon)
 
+    # FLECHAS DE EVACUACIÓN: rutas sobre suelos reales y cajas exportadas.
+    # El destino exterior es provisional y debe validarse como zona segura.
+    flechas = None
+    try:
+        with np.load(SUELOS_ASSETS) as datos_suelo:
+            nombres_suelo = datos_suelo["names"].copy()
+        navegador = NavegadorEvacuacion(
+            suelos, nombres_suelo, colisiones,
+            destino=configurar_destino(),
+        )
+        flechas = RenderizadorFlechas(navegador)
+        print(f"Rutas: {len(navegador.distancias)} nodos conectados al exterior")
+        print(f"Destino exterior provisional: {navegador.destino}")
+        dist = navegador.distancia_restante(
+            (float(eye[0]), float(eye[1])-ALTURA_OJOS, float(eye[2]))
+        )
+        if dist is not None:
+            print(f"Recorrido estimado desde el spawn: {dist:.1f} unidades")
+        print("Flechas de evacuación: activas (F3 para ocultarlas/mostrarlas)")
+    except Exception as error:
+        # Mantener navegable el simulador si las rutas no se pueden construir.
+        print(f"AVISO: las flechas no pudieron inicializarse: {error}")
+
     frames = 0
     last = glfw.get_time()
 
@@ -401,6 +425,7 @@ def main():
     f1_prev = False
     f2_prev = False
     n_prev = False
+    f3_prev = False
 
     # Bucle principal del simulador
     while (
@@ -563,6 +588,14 @@ def main():
 
         gestor_notas.actualizar(dt, eye)
 
+        # F3 muestra/oculta flechas. La ruta se actualiza al desplazarse.
+        f3 = k(glfw.KEY_F3)
+        if flechas is not None:
+            if f3 and not f3_prev:
+                print("Flechas visibles:" if flechas.alternar() else "Flechas ocultas")
+            flechas.actualizar(eye)
+        f3_prev = f3
+
         # ---------------------------------
         # 6. CONFIGURACIÓN DEL RENDERIZADO
         # ---------------------------------
@@ -654,6 +687,12 @@ def main():
 
         glDepthMask(GL_TRUE)
         glDisable(GL_BLEND)
+
+        # Flechas verdes sobre la geometría del suelo, antes del HUD 2D.
+        # Siempre rellenas, incluso si F1 activa el modo wireframe.
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+        if flechas is not None:
+            flechas.dibujar(vp)
 
         # Dibujar nota Post-it en la esquina superior derecha siempre rellena
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
