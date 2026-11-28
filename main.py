@@ -29,12 +29,16 @@ from OpenGL.GL import (
     GL_RGB,
     GL_SRC_ALPHA,
     GL_STATIC_DRAW,
-    GL_TRIANGLES,   
+    GL_TEXTURE0,
+    GL_TEXTURE_2D,
+    GL_TRIANGLES,
     GL_TRUE,
     GL_UNSIGNED_BYTE,
     GL_VERTEX_SHADER,
+    glActiveTexture,
     glAttachShader,
     glBindBuffer,
+    glBindTexture,
     glBindVertexArray,
     glBlendFunc,
     glBufferData,
@@ -60,6 +64,7 @@ from OpenGL.GL import (
     glReadPixels,
     glShaderSource,
     glUniform1f,
+    glUniform1i,
     glUniform3fv,
     glUniform4fv,
     glUniformMatrix4fv,
@@ -71,6 +76,7 @@ from OpenGL.GL import (
 from DiaNoche import RenderizadorCielo, SistemaDiaNoche
 from NotasDesastre import GestorNotasDesastre, RenderizadorNotaPostit
 from RutasEvacuacion import NavegadorEvacuacion, RenderizadorFlechas, configurar_destino
+from Texturas import GestorTexturas
 
 ASSETS = Path(__file__).parent / "assets" / "pabellon_final.npz"
 COLISIONES_ASSETS = (
@@ -97,18 +103,90 @@ FS = """#version 330 core
 in vec3 vN; in vec3 vP;
 uniform vec4 uColor; uniform float uEmit; uniform vec3 uSun; uniform vec3 uEye;
 uniform vec3 uSunColor; uniform vec3 uAmbGround; uniform vec3 uAmbSky; uniform vec3 uSkyColor;
+uniform sampler2D uTex;
+uniform float uTexScale; uniform float uBump; uniform float uSpec; uniform float uShininess;
+uniform float uMacro; uniform float uEsVidrio;
 out vec4 FragColor;
+
+// Aplica la textura en cualquier cara segun hacia donde mire (triplanar)
+vec4 muestreo_triplanar(vec3 p, vec3 n, float escala, out vec3 grad_relieve) {
+    vec3 w = max(abs(n) - 0.2, 0.0);
+    w = pow(w, vec3(4.0));
+    w /= max(w.x + w.y + w.z, 1e-5);
+
+    vec4 tx = texture(uTex, p.zy * escala);
+    vec4 ty = texture(uTex, p.xz * escala);
+    vec4 tz = texture(uTex, p.xy * escala);
+    vec4 color_tex = tx * w.x + ty * w.y + tz * w.z;
+
+    // Calcula el relieve comparando el canal alfa con los pixeles vecinos
+    float paso = 1.0 / 256.0;
+    grad_relieve = vec3(0.0);
+    if (abs(n.y) >= abs(n.x) && abs(n.y) >= abs(n.z)) {
+        float hx = texture(uTex, p.xz * escala + vec2(paso, 0.0)).a - ty.a;
+        float hz = texture(uTex, p.xz * escala + vec2(0.0, paso)).a - ty.a;
+        grad_relieve = vec3(hx, 0.0, hz);
+    } else if (abs(n.x) >= abs(n.z)) {
+        float hz = texture(uTex, p.zy * escala + vec2(paso, 0.0)).a - tx.a;
+        float hy = texture(uTex, p.zy * escala + vec2(0.0, paso)).a - tx.a;
+        grad_relieve = vec3(0.0, hy, hz);
+    } else {
+        float hx = texture(uTex, p.xy * escala + vec2(paso, 0.0)).a - tz.a;
+        float hy = texture(uTex, p.xy * escala + vec2(0.0, paso)).a - tz.a;
+        grad_relieve = vec3(hx, hy, 0.0);
+    }
+    return color_tex;
+}
+
 void main(){
     vec3 n = normalize(vN);
     if(!gl_FrontFacing) n = -n;
-    float diff = max(dot(n, uSun), 0.0);
-    float hemi = 0.5 + 0.5 * n.y;
-    vec3 amb = mix(uAmbGround, uAmbSky, hemi);
-    vec3 col = uColor.rgb * (amb + uSunColor * diff);
-    col = mix(col, uColor.rgb, uEmit);
+
+    // 1. Color y relieve desde la textura
+    vec3 grad = vec3(0.0);
+    vec4 tex = muestreo_triplanar(vP, n, uTexScale, grad);
+
+    // Variacion suave a gran escala para evitar que el pasto o piso se vea repetido
+    if (uMacro > 0.0) {
+        vec4 tex_lejos = texture(uTex, vP.xz * (uTexScale * 0.23) + vec2(0.37, 0.71));
+        float onda = 1.0 + uMacro * (sin(vP.x * 0.19 + vP.z * 0.13) * 0.5 + (tex_lejos.a - 0.5));
+        tex.rgb *= clamp(onda, 0.80, 1.20);
+    }
+
+    // Inclina un poco la normal para dar sensacion de profundidad al material
+    grad = clamp(grad - n * dot(grad, n), vec3(-0.35), vec3(0.35));
+    vec3 n_relieve = normalize(n - grad * (uBump * 6.0));
+
+    // 2. Luz del sol, luz ambiental del cielo y rebote suave en techos
+    float diff = max(dot(n_relieve, uSun), 0.0);
+    float hemi = 0.5 + 0.5 * n_relieve.y;
+    float rebote = max(-n.y, 0.0) * 0.30;
+    vec3 amb = mix(uAmbGround, uAmbSky, hemi) + uAmbSky * rebote;
+
+    vec3 base = uColor.rgb * tex.rgb;
+    vec3 col = base * (amb + uSunColor * diff);
+
+    // 3. Brillo segun el tipo de material (piso pulido, metal, madera, etc.)
+    vec3 V = normalize(uEye - vP);
+    vec3 H = normalize(uSun + V);
+    float spec = pow(max(dot(n_relieve, H), 0.0), uShininess) * uSpec;
+    float fresnel = pow(1.0 - max(dot(n_relieve, V), 0.0), 4.0);
+    col += uSunColor * spec + uSkyColor * (fresnel * uSpec * 0.35);
+
+    // Materiales con luz propia (focos LED y senales verdes)
+    col = mix(col, base, uEmit);
+
+    // Reflejo ligero en ventanas de vidrio
+    float alpha = uColor.a;
+    if (uEsVidrio > 0.5) {
+        col = mix(col, uSkyColor * 0.85 + vec3(0.15), fresnel * 0.55);
+        alpha = mix(alpha * 0.78, min(0.82, alpha + 0.35), fresnel);
+    }
+
+    // 4. Niebla suave a lo lejos
     float d = length(vP - uEye);
     col = mix(col, uSkyColor, clamp((d - 80.0) / 220.0, 0.0, 0.85));
-    FragColor = vec4(col, uColor.a);
+    FragColor = vec4(col, alpha);
 }
 """
 
@@ -131,9 +209,10 @@ def compile_program():
 
 
 class Mesh:
-    def __init__(self, verts, color, emit):
+    def __init__(self, verts, color, emit, nombre=""):
         self.count = len(verts)
         self.color, self.emit = color, emit
+        self.nombre = nombre
         self.vao = glGenVertexArrays(1)
         vbo = glGenBuffers(1)
         glBindVertexArray(self.vao)
@@ -152,12 +231,29 @@ class Mesh:
 def load_scene():
     data = np.load(ASSETS)
     opaque, glass = [], []
+    techos = []
     for k in data.files:
         if k.startswith("_c_"):
             continue
         c = data["_c_" + k]
-        m = Mesh(np.ascontiguousarray(data[k]), c[:4], c[4])
+        verts = np.ascontiguousarray(data[k])
+
+        # Las caras inferiores de las losas de piso son techos: darles acabado liso de techo
+        if k in ("MAT_Piso_Porcelanato_Aula", "MAT_Piso_Pasillo_Terrazo"):
+            tris = verts.reshape(-1, 3, 6)
+            es_techo = tris[:, 0, 4] < -0.5
+            if np.any(es_techo):
+                techos.append(tris[es_techo].reshape(-1, 6))
+                verts = np.ascontiguousarray(tris[~es_techo].reshape(-1, 6))
+
+        if len(verts) == 0:
+            continue
+        m = Mesh(verts, c[:4], c[4], nombre=k)
         (glass if c[3] < 0.99 else opaque).append(m)
+
+    if techos:
+        color_techo = np.array([0.84, 0.85, 0.87, 1.0], np.float32)
+        opaque.append(Mesh(np.ascontiguousarray(np.vstack(techos)), color_techo, 0.0, nombre="MAT_Techo_Interior"))
     return opaque, glass
 
 
@@ -165,7 +261,7 @@ def make_ground(size=400.0):
     y = -0.1
     v = [(-size, y, -size), (-size, y, size), (size, y, size), (-size, y, -size), (size, y, size), (size, y, -size)]
     arr = np.array([[*p, 0, 1, 0] for p in v], np.float32)
-    return Mesh(arr, np.array([0.33, 0.50, 0.28, 1.0], np.float32), 0.0)
+    return Mesh(arr, np.array([0.33, 0.50, 0.28, 1.0], np.float32), 0.0, nombre="MAT_Cesped_Exterior")
 
 
 def perspective(fov, aspect, near, far):
@@ -346,8 +442,9 @@ def main():
     glfw.swap_interval(1)
     glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_DISABLED)
 
-    # Preparar el escenario
+    # Preparar el escenario y sus texturas
     prog = compile_program()
+    gestor_texturas = GestorTexturas()
     cielo = RenderizadorCielo()
     hud_notas = RenderizadorNotaPostit()
     opaque, glass = load_scene()
@@ -360,6 +457,8 @@ def main():
         for n in (
             "uVP", "uColor", "uEmit", "uSun", "uEye",
             "uSunColor", "uAmbGround", "uAmbSky", "uSkyColor",
+            "uTex", "uTexScale", "uBump", "uSpec", "uShininess",
+            "uMacro", "uEsVidrio",
         )
     }
 
@@ -652,18 +751,28 @@ def main():
         )
 
         # ---------------------------------
-        # 7. DIBUJAR LOS OBJETOS
+        # 7. DIBUJAR LOS OBJETOS CON TEXTURA
         # ---------------------------------
 
+        glActiveTexture(GL_TEXTURE0)
+        glUniform1i(loc["uTex"], 0)
+        tex_actual = None
+
         def draw(m):
-            glUniform4fv(
-                loc["uColor"], 1, m.color
-            )
+            nonlocal tex_actual
+            tex_id, color_final, cfg = gestor_texturas.obtener_material(m.nombre, m.color)
+            if tex_id != tex_actual:
+                glBindTexture(GL_TEXTURE_2D, tex_id)
+                tex_actual = tex_id
 
-            glUniform1f(
-                loc["uEmit"], m.emit
-            )
-
+            glUniform4fv(loc["uColor"], 1, color_final)
+            glUniform1f(loc["uEmit"], m.emit)
+            glUniform1f(loc["uTexScale"], cfg.escala)
+            glUniform1f(loc["uBump"], cfg.relieve)
+            glUniform1f(loc["uSpec"], cfg.brillo)
+            glUniform1f(loc["uShininess"], cfg.dureza)
+            glUniform1f(loc["uMacro"], cfg.variacion_macro)
+            glUniform1f(loc["uEsVidrio"], 1.0 if cfg.es_vidrio else 0.0)
             m.draw()
 
         draw(ground)

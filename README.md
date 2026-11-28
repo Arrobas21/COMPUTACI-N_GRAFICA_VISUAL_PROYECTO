@@ -12,6 +12,7 @@ SimuladorFinal/
 ├── DiaNoche.py              # Iluminación de día y noche
 ├── NotasDesastre.py         # Mensajes de seguridad en pantalla
 ├── RutasEvacuacion.py       # Cálculo de rutas y flechas dinámicas
+├── Texturas.py              # Texturas procedurales para los materiales
 ├── validar_rutas.py         # Comprobación numérica de rutas
 ├── requirements.txt
 ├── assets/
